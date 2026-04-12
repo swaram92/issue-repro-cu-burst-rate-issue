@@ -3,6 +3,7 @@ import sys
 import io
 import json
 import time
+import random        
 import urllib3
 import base64
 import logging
@@ -24,7 +25,7 @@ from azure.storage.blob.aio import ContainerClient
 from azure.core.exceptions import ResourceNotFoundError
 from azure.cosmos import CosmosClient, PartitionKey, exceptions
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from threading import Lock, Semaphore
 
 # below for telemetry = MS support
@@ -34,11 +35,6 @@ from fastapi import FastAPI
 
 from azure.identity import DefaultAzureCredential
 
-
-### !!! for local use
-#from dotenv import find_dotenv, load_dotenv
-
-# Your internal modules
 sys.path.append(os.path.join(os.path.dirname(os.getcwd()), 'python'))
 
 # 2/1/2026 Ramesh - logic for writing field extract as json rec for bulk import to cosmos
@@ -46,10 +42,10 @@ sys.path.append(os.path.join(os.path.dirname(os.getcwd()), 'python'))
 #                 - bulk write to cosmos db
 # 2/4             - pass number of records to process as parameter and print progress
 #                 - print to stderr and flush = true
-# 2/12            - multithreaded version 
+# 2/12            - multithreaded version
 # 2/13            - Added retry logic for 429 errors with exponential backoff
 # 2/25            - print doc handle on poll max error
-#                 - poll_max_retries as parm, need to bump from 3 
+#                 - poll_max_retries as parm, need to bump from 3
 # 2/26            - add telemetry with azure-monitor-opentelemetry
 #                 - use managed identity instead of API key, so multiple analyzers can handle the load
 # 2/27            - comment AZURE_AI_API_KEY
@@ -57,34 +53,52 @@ sys.path.append(os.path.join(os.path.dirname(os.getcwd()), 'python'))
 # 3/1             - multi-endpoint support: AZURE_AI_ENDPOINTS env var (comma-separated)
 #                   round-robin load balancing across endpoints
 # 3/3             - add update_ts to record inserted to fields extracted
-# 3/4             - add analyzer_id to cosmos db 
+# 3/4             - add analyzer_id to cosmos db
 # 4/2             - pass imaging api url as parm
-
+# 4/7             - 2 parms - initial delay before polling starts, interval between poll attempts
+# 4/9             - changes for part of monthly file (has 10 parts) - pass EXTRACT_PART as parm
+# 4/10            - handle when claim number is not present in onbase
+# 4/10            - per-endpoint HTTP sessions, per-endpoint semaphores, poll timeout, backpressure
+# 4/11            - increase max_cu_concurrency: to 10 from 5 
+# 4/12            - max concurrency at 20 and add jitter before analyze_binary
 
 # Thread-safe file writing lock
 file_write_lock = Lock()
 
-# Thread-safe endpoint rotation lock
-endpoint_lock = Lock()
 
-# Rate limiting semaphore (allows N concurrent API calls)
-# This will be initialized in main() based on MAX_WORKERS
+class EndpointClient:
+    """Per-endpoint HTTP session with isolated connection pool."""
+
+    def __init__(self, endpoint: str, max_connections: int = 5):
+        self.endpoint = endpoint
+        self.session  = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=max_connections,
+            pool_maxsize=max_connections
+        )
+        self.session.mount('https://', adapter)
+
+    def post(self, url, **kwargs):
+        return self.session.post(url, **kwargs)
+
+    def get(self, url, **kwargs):
+        return self.session.get(url, **kwargs)
 
 
 class EndpointRotator:
     """Thread-safe round-robin endpoint selector."""
 
-    def __init__(self, endpoints: list[str]):
-        if not endpoints:
+    def __init__(self, endpoint_clients: list):
+        if not endpoint_clients:
             raise ValueError("At least one Azure AI endpoint must be provided.")
-        self._cycle = cycle(endpoints)
-        self._lock = Lock()
-        self.endpoints = endpoints
-        print(f"✅ EndpointRotator initialized with {len(endpoints)} endpoint(s):")
-        for ep in endpoints:
-            print(f"   • {ep}")
+        self._cycle  = cycle(endpoint_clients)
+        self._lock   = Lock()
+        self.clients = endpoint_clients
+        print(f"✅ EndpointRotator initialized with {len(endpoint_clients)} endpoint(s):")
+        for ec in endpoint_clients:
+            print(f"   • {ec.endpoint}")
 
-    def next(self) -> str:
+    def next(self) -> "EndpointClient":
         with self._lock:
             return next(self._cycle)
 
@@ -96,24 +110,25 @@ def parse_endpoints(raw: str) -> list[str]:
 
 def main():
 
-    # opentelemetry changes
     configure_azure_monitor()
 
     logger = logging.getLogger(__name__)
     logger.addHandler(AzureLogHandler())
     logger.setLevel(logging.INFO)
-
-    logger.info(" ✅ Container App started")
+    logger.info("✅ Container App started")
 
     try:
-        # suppress https insecure warnings for onbase
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        
+
         # ---- env vars ----
-        max_records         = int(os.getenv("MAX_RECORDS", "0"))  # 0 = no limit
-        max_workers         = int(os.getenv("MAX_WORKERS", "15"))  # default 15 threads
-        poll_max_retries    = int(os.getenv("POLL_MAX_RETRIES", "3"))  # default 3 times
-        rate_limit_delay    = float(os.getenv("RATE_LIMIT_DELAY", "0.1"))  # delay between API calls in seconds
+        max_records         = int(os.getenv("MAX_RECORDS",        "0"))
+        max_workers         = int(os.getenv("MAX_WORKERS",        "15"))
+        max_cu_concurrency  = int(os.getenv("MAX_CU_CONCURRENCY", "10"))   # CU slots per endpoint
+        poll_max_retries    = int(os.getenv("POLL_MAX_RETRIES",   "3"))
+        rate_limit_delay    = float(os.getenv("RATE_LIMIT_DELAY", "0.1"))
+        poll_initial_delay  = float(os.getenv("POLL_INITIAL_DELAY","6.0"))
+        poll_interval       = float(os.getenv("POLL_INTERVAL",    "0.5"))
+        poll_timeout        = float(os.getenv("POLL_TIMEOUT",     "120.0"))  # max seconds to poll
 
         storage_account     = os.getenv("AZURE_STORAGE_ACCOUNT_NAME")
         storage_key         = os.getenv("AZURE_STORAGE_ACCOUNT_KEY")
@@ -121,84 +136,84 @@ def main():
         base_dir            = os.getenv("AZURE_FILE_BASE_DIR", "dochandles")
         extract_yyyy        = os.getenv("EXTRACT_YYYY")
         extract_mm          = os.getenv("EXTRACT_MM")
+        extract_part        = os.getenv("EXTRACT_PART")
 
-        # cosmos db account 
-        COSMOS_ENDPOINT      = os.getenv("COSMOS_ENDPOINT")
-        COSMOS_KEY           = os.getenv("COSMOS_KEY")
-        COSMOS_DB            = os.getenv("COSMOS_DB")
+        COSMOS_ENDPOINT     = os.getenv("COSMOS_ENDPOINT")
+        COSMOS_KEY          = os.getenv("COSMOS_KEY")
+        COSMOS_DB           = os.getenv("COSMOS_DB")
 
-        # Azure file name - for writing CU extract as JSON 
         cu_json_file_share_name = os.getenv("AZURE_CU_JSON_FILE_SHARE_NAME")
         output_dir              = os.getenv("AZURE_CU_JSON_OUTPUT_DIR", "output")
-
-        onbase_api_host     = os.getenv("ONBASE_API_HOST", "api.saif.com")  # e.g. "api.saif.com" or "apitest.saif.com"
+        onbase_api_host         = os.getenv("ONBASE_API_HOST", "api.saif.com")
 
         logging.basicConfig(level=logging.WARNING)
 
         # ---- Multi-endpoint support ----
-        # AZURE_AI_ENDPOINTS: comma-separated list, e.g.:
-        #   "https://endpoint1.azure.com/,https://endpoint2.azure.com/"
-        # Falls back to AZURE_AI_ENDPOINT (single) for backwards compatibility.
         raw_endpoints = os.getenv("AZURE_AI_ENDPOINTS") or os.getenv("AZURE_AI_ENDPOINT", "")
         if not raw_endpoints:
             raise ValueError("Must set AZURE_AI_ENDPOINTS (or AZURE_AI_ENDPOINT) environment variable.")
 
-        endpoint_list = parse_endpoints(raw_endpoints)
-        endpoint_rotator = EndpointRotator(endpoint_list)
+        endpoint_list    = parse_endpoints(raw_endpoints)
 
-        API_VERSION               = "2025-11-01"
-        analyzer_id               = os.getenv("AZURE_AI_ANALYZER_ID")
-   
-        print(f'!!! Parameters: YYYY={extract_yyyy}, MM={extract_mm}, max_records={max_records}, max_workers={max_workers}')
-        print(f'!!! Rate limit delay: {rate_limit_delay}s between API calls')
+        # Per-endpoint HTTP session (isolated connection pool)
+        endpoint_clients = [EndpointClient(ep, max_connections=max_cu_concurrency)
+                            for ep in endpoint_list]
+        endpoint_rotator = EndpointRotator(endpoint_clients)
+
+        # Per-endpoint semaphore — each endpoint allows max_cu_concurrency concurrent CU calls
+        endpoint_semaphores = {ep: Semaphore(max_cu_concurrency) for ep in endpoint_list}
+
+        API_VERSION  = "2025-11-01"
+        analyzer_id  = os.getenv("AZURE_AI_ANALYZER_ID")
+
+        print(f'!!! Parameters: YYYY={extract_yyyy}, MM={extract_mm}, PART={extract_part}, '
+              f'max_records={max_records}, max_workers={max_workers}, max_cu_concurrency={max_cu_concurrency}')
+        print(f'!!! Rate limit delay: {rate_limit_delay}s between OnBase calls')
+        print(f'!!! Poll initial delay: {poll_initial_delay}s | Poll interval: {poll_interval}s | Poll timeout: {poll_timeout}s')
         print(f'!!! Endpoints ({len(endpoint_list)}): {endpoint_list}')
-        print(f'!!! API_VERSION: {API_VERSION} ')
-        print(f'!!! ANALYZER_ID: {analyzer_id} ')
-
-        print(f'!!! ONBASE_API_HOST: {onbase_api_host}')   # ← add this line
+        print(f'!!! API_VERSION: {API_VERSION}')
+        print(f'!!! ANALYZER_ID: {analyzer_id}')
+        print(f'!!! ONBASE_API_HOST: {onbase_api_host}')
 
         extract_yyyy_mm = f"{int(extract_yyyy):04d}-{int(extract_mm):02d}"
-        file_name = f"dochandles_{extract_yyyy_mm}.csv"  
 
-        # Managed identity change
+        if extract_part:
+            part_num         = int(extract_part)
+            file_name        = f"dochandles_{extract_yyyy_mm}-{part_num}.csv"
+            output_file_name = f"cosmos_extract_{extract_yyyy_mm}-{part_num}.jsonl"
+        else:
+            file_name        = f"dochandles_{extract_yyyy_mm}.csv"
+            output_file_name = f"cosmos_extract_{extract_yyyy_mm}.jsonl"
+
         credential = DefaultAzureCredential()
-        token = credential.get_token("https://ai.azure.com/.default")
+        token      = credential.get_token("https://ai.azure.com/.default")
+        print('!!! Managed Identity token acquired.')
 
-        print(f'!!! Managed Identity token acquired.')
-
-        # ---- connect to Azure File Share ----
-        service_client = ShareServiceClient(
+        # ---- Azure File Share ----
+        service_client  = ShareServiceClient(
             account_url=f"https://{storage_account}.file.core.windows.net",
             credential=storage_key
         )
         print('!!! Storage acct init complete')
-        
-        share_client = service_client.get_share_client(file_share_name)
-        print('!!! Storage acct got share name complete')
-        
+
+        share_client    = service_client.get_share_client(file_share_name)
         base_dir_client = share_client.get_directory_client(base_dir)
-        print('!!! base_dir_client complete')
-        
-        # prepare to read azure file share
-        file_client = base_dir_client.get_file_client(file_name)
+        file_client     = base_dir_client.get_file_client(file_name)
         print(f"✅ filename {file_name}")
 
-        ####### prepare file share for json dump
         cu_json_share_client = service_client.get_share_client(cu_json_file_share_name)
-        base_dir_client = cu_json_share_client.get_directory_client(output_dir)
+        cu_base_dir_client   = cu_json_share_client.get_directory_client(output_dir)
 
-        # prepare for cosmos bulk load
-        output_file_name = f"cosmos_extract_{extract_yyyy_mm}.jsonl"
-        output_file_client = base_dir_client.get_file_client(output_file_name)
-
+        output_file_client = cu_base_dir_client.get_file_client(output_file_name)
         delete_file_if_exists(output_file_client)
 
-        ####### end of file share json dump
-        
+        error_file_name   = output_file_name.replace("cosmos_extract_", "error_").replace(".jsonl", "-err.jsonl")
+        error_file_client = cu_base_dir_client.get_file_client(error_file_name)
+        delete_file_if_exists(error_file_client)
+
         df = read_dochandles_to_df(file_client)
         print(df.head())
 
-        # Limit records if specified
         if max_records > 0:
             df = df.head(max_records)
             print(f"Limited to {max_records} records")
@@ -206,38 +221,63 @@ def main():
         total_records = len(df)
         print(f"\n🚀 Starting multithreaded processing with {max_workers} workers for {total_records} records\n")
 
-        # Rate limiter to prevent overwhelming the APIs
-        rate_limiter = Semaphore(max_workers)
-        
-        # Process records in parallel
         processed_count = 0
-        error_count = 0
-        
+        error_count     = 0
+
+        # Backpressure: never queue more than 2x workers ahead of completion
+        SUBMIT_BATCH_SIZE = max_workers * 2
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all tasks — each thread picks its own endpoint via the rotator
-            future_to_row = {
-                executor.submit(
-                    process_single_document,
-                    row,
-                    endpoint_rotator,       # <-- rotator instead of single endpoint
-                    API_VERSION,
-                    analyzer_id,
-                    output_file_client,
-                    rate_limiter,
-                    rate_limit_delay,
-                    poll_max_retries,
-                    token,
-                    onbase_api_host     
-                ): (idx, row) 
-                for idx, row in df.iterrows()
-            }
-            
-            # Process completed tasks with progress bar
+            active_futures = {}
+
             with tqdm(total=total_records, desc="Processing documents") as pbar:
-                for future in as_completed(future_to_row):
-                    idx, row = future_to_row[future]
+
+                for idx, row in df.iterrows():
+
+                    # Drain completed futures before submitting more if queue is full
+                    while len(active_futures) >= SUBMIT_BATCH_SIZE:
+                        done, _ = wait(active_futures.keys(), return_when=FIRST_COMPLETED)
+                        for f in done:
+                            r_idx, r_row = active_futures.pop(f)
+                            try:
+                                result = f.result()
+                                if result['success']:
+                                    processed_count += 1
+                                else:
+                                    error_count += 1
+                                    print(f"⚠️ Document {result['document_handle']} failed: {result['error']}")
+                            except Exception as exc:
+                                error_count += 1
+                                print(f"❌ Row {r_idx} generated exception: {exc}")
+                            pbar.update(1)
+                            if (processed_count + error_count) % 100 == 0:
+                                print(f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] "
+                                      f" ✅ Processed: {processed_count}, Errors: {error_count}")
+
+                    future = executor.submit(
+                        process_single_document,
+                        row,
+                        endpoint_rotator,
+                        endpoint_semaphores,
+                        API_VERSION,
+                        analyzer_id,
+                        output_file_client,
+                        error_file_client,
+                        rate_limit_delay,
+                        poll_max_retries,
+                        poll_initial_delay,
+                        poll_interval,
+                        poll_timeout,
+                        token,
+                        onbase_api_host
+                    )
+                    active_futures[future] = (idx, row)
+
+                # Drain remaining futures after all rows submitted
+                for f in as_completed(active_futures.keys()):
+                    r_idx, r_row = active_futures[f]
                     try:
-                        result = future.result()
+                        result = f.result()
                         if result['success']:
                             processed_count += 1
                         else:
@@ -245,11 +285,8 @@ def main():
                             print(f"⚠️ Document {result['document_handle']} failed: {result['error']}")
                     except Exception as exc:
                         error_count += 1
-                        print(f"❌ Row {idx} generated exception: {exc}")
-                    
+                        print(f"❌ Row {r_idx} generated exception: {exc}")
                     pbar.update(1)
-                    
-                    # Progress logging every 100 records
                     if (processed_count + error_count) % 100 == 0:
                         print(f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] "
                               f"Processed: {processed_count}, Errors: {error_count}")
@@ -257,51 +294,38 @@ def main():
         print(f"\n✅ Multithreaded processing complete!")
         print(f"   Total: {total_records} | Success: {processed_count} | Errors: {error_count}\n")
 
-        # Download entire file from azure file share and upload to cosmos DB
-        print(f"About to initiate ShareFileClient for Cosmos upload")
-
+        # ---- Cosmos DB bulk upload ----
+        print("About to initiate ShareFileClient for Cosmos upload")
         file_client = ShareFileClient(
             account_url=f"https://{storage_account}.file.core.windows.net",
             share_name=cu_json_file_share_name,
             file_path=f"{output_dir}/{output_file_name}",
-            credential=storage_key 
+            credential=storage_key
         )
 
-        # Download file content
         print(f"Downloading {output_file_name} from Azure File Share...")
         download_stream = file_client.download_file()
-        file_content = download_stream.readall().decode('utf-8')
+        file_content    = download_stream.readall().decode('utf-8')
 
-        # --- CONNECT TO COSMOS DB ---
         COSMOS_CONTAINER = 'container_input'
-        
-        client = CosmosClient(COSMOS_ENDPOINT, COSMOS_KEY)
-        database = client.get_database_client(COSMOS_DB)
+        client    = CosmosClient(COSMOS_ENDPOINT, COSMOS_KEY)
+        database  = client.get_database_client(COSMOS_DB)
         container = database.get_container_client(COSMOS_CONTAINER)
 
-        # --- BULK INSERT DOCUMENTS ---
         print("Preparing documents for Cosmos DB...")
-
-        documents = []
-        for line in file_content.strip().splitlines():
-            if line:
-                doc = json.loads(line)
-                documents.append(doc)
-
+        documents = [json.loads(line) for line in file_content.strip().splitlines() if line]
         print(f"Loaded {len(documents)} documents from file. Starting bulk insert...")
 
-        # Use threading for Cosmos DB inserts as well
-        cosmos_workers = min(10, max_workers)  # Limit Cosmos workers to avoid throttling
-        cosmos_errors = 0
-        
+        cosmos_workers = min(10, max_workers)
+        cosmos_errors  = 0
+
         with ThreadPoolExecutor(max_workers=cosmos_workers) as executor:
             futures = [executor.submit(upsert_document, container, doc) for doc in documents]
-            
             with tqdm(total=len(documents), desc="Uploading to Cosmos") as pbar:
                 for future in as_completed(futures):
                     try:
                         future.result()
-                    except Exception as e:
+                    except Exception:
                         cosmos_errors += 1
                     pbar.update(1)
 
@@ -313,66 +337,64 @@ def main():
 
 
 def process_single_document(row, endpoint_rotator: EndpointRotator,
+                             endpoint_semaphores: dict,
                              API_VERSION, analyzer_id,
-                             output_file_client, rate_limiter,
-                             rate_limit_delay, poll_max_retries, token,
-                             onbase_api_host: str = "api.saif.com"
-                             ):
-    """
-    Process a single document row. This function is called by each thread.
-    Each call picks the next available endpoint via round-robin rotation.
-    Returns a dict with success status and error info if applicable.
-    """
-    document_handle = int(row['dochandle'])
-    claim_number = int(row['claimnumber'])
-    
-    result = {
-        'success': False,
-        'document_handle': document_handle,
-        'claim_number': claim_number,
-        'error': None
-    }
-    
+                             output_file_client, error_file_client,
+                             rate_limit_delay, poll_max_retries,
+                             poll_initial_delay, poll_interval, poll_timeout,
+                             token, onbase_api_host: str = "api.saif.com"):
+
+    document_handle = int(row['dochandle'])   if pd.notna(row['dochandle'])   else None
+    claim_number    = int(row['claimnumber']) if pd.notna(row['claimnumber']) else None
+
+    if document_handle is None:
+        error_rec = {"error": "Missing dochandle", "row": row.to_dict()}
+        append_line_to_file(error_file_client, json.dumps(error_rec, ensure_ascii=False, default=str))
+        return {'success': False, 'document_handle': None, 'claim_number': None, 'error': 'Missing dochandle'}
+
+    result = {'success': False, 'document_handle': document_handle,
+              'claim_number': claim_number, 'error': None}
+
     try:
-        # Pick endpoint for this document (round-robin)
-        azure_ai_endpoint = endpoint_rotator.next()
+        # OnBase fetch — no semaphore, runs freely
+        #if rate_limit_delay > 0:
+        #    time.sleep(rate_limit_delay)
+        file_bytes = fetch_api(document_handle, onbase_api_host)
 
-        # Rate limiting - wait for permission to call API
-        with rate_limiter:
-            # Optional: add small delay between API calls
-            if rate_limit_delay > 0:
-                time.sleep(rate_limit_delay)
-            
-            # ---- Fetch file from OnBase ----
-            file_bytes = fetch_api(document_handle,onbase_api_host)
-            
-        # Analyze with Azure AI (outside rate limiter to allow other threads to fetch)
-        analyze_status = ''
-        print(f"➡️ analyze binary {document_handle} via {azure_ai_endpoint}", flush=True)
-        analysis_result = analyze_binary_bytes(
-            azure_ai_endpoint,
-            API_VERSION,
-            analyzer_id,
-            file_bytes,
-            analyze_status,
-            document_handle,
-            poll_max_retries,
-            token
-        )
-        print(f"⬅️ analyze binary finished POST {document_handle}", flush=True)
+        # Pick endpoint then throttle CU calls per-endpoint
+        endpoint_client = endpoint_rotator.next()
+        with endpoint_semaphores[endpoint_client.endpoint]:
 
-        # Build unique Cosmos ID
-        cosmos_id = f"{claim_number}_{document_handle}"
+            # ✅ Stagger CU POSTs to avoid thundering herd across threads
+            jitter = random.uniform(0, 0.5)   # 0–500 ms
+            time.sleep(jitter)
 
-        # Extract fields
+            print(f"➡️ analyze binary {document_handle} via {endpoint_client.endpoint}", flush=True)
+            analysis_result = analyze_binary_bytes(
+                endpoint_client,
+                API_VERSION,
+                analyzer_id,
+                file_bytes,
+                document_handle,
+                poll_max_retries,
+                poll_initial_delay,
+                poll_interval,
+                poll_timeout,
+                token
+            )
+        print(f"⬅️ analyze binary finished {document_handle}", flush=True)
+
+        cosmos_id = (f"{claim_number}_{document_handle}"
+                     if claim_number is not None else f"unknown_{document_handle}")
+
         fields_extracted = {
-            "id": cosmos_id,
+            "id":                 cosmos_id,
             "analysis_result_id": analysis_result.get("id"),
-            "analyzer_id":analyzer_id,
-            "document_handle": document_handle,
-            "claim_number": claim_number,
-            "status": analysis_result.get("status"),
-            "update_ts": datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            "analyzer_id":        analyzer_id,
+            "document_handle":    document_handle,
+            "claim_number":       claim_number,
+            "status":             analysis_result.get("status"),
+            "update_ts":          datetime.now(timezone.utc).isoformat(timespec='seconds'),
             "fields": (
                 analysis_result
                 .get("result", {})
@@ -381,22 +403,24 @@ def process_single_document(row, endpoint_rotator: EndpointRotator,
             )
         }
 
-        json_line = json.dumps(fields_extracted, ensure_ascii=False)
-        
-        # Thread-safe file write
-        append_line_to_file(output_file_client, json_line)
-        
+        append_line_to_file(output_file_client, json.dumps(fields_extracted, ensure_ascii=False))
         result['success'] = True
-        
+
     except Exception as e:
         result['error'] = str(e)
         print(f"⚠️ Error processing document_handle {document_handle}: {e}", file=sys.stderr)
-    
+        error_rec = {
+            "document_handle": document_handle,
+            "claim_number":    claim_number,
+            "error":           str(e),
+            "ts":              datetime.now(timezone.utc).isoformat(timespec='seconds')
+        }
+        append_line_to_file(error_file_client, json.dumps(error_rec, ensure_ascii=False))
+
     return result
 
 
 def upsert_document(container, doc):
-    """Helper function to upsert a single document to Cosmos DB"""
     try:
         container.upsert_item(doc)
     except exceptions.CosmosHttpResponseError as e:
@@ -405,132 +429,101 @@ def upsert_document(container, doc):
 
 
 def read_dochandles_to_df(file_client):
-    # ---- download file ----
     download_stream = file_client.download_file()
-    csv_bytes = download_stream.readall()
-
-    print(f"✅ file download successful!")
-
-    # ---- load into pandas ----
+    csv_bytes       = download_stream.readall()
+    print("✅ file download successful!")
     df = pd.read_csv(io.BytesIO(csv_bytes))
-
     print(f"✅ Loaded {len(df)} records from Azure Files")
     return df
 
 
 def fetch_api(document_handle, onbase_api_host: str = "api.saif.com"):
-
-    doc_url = f"https://{onbase_api_host}/ImagingAPI/v1/images/getbydocumenthandle/{document_handle}/download/"
-
-    headers = {
-        "Accept": "application/json"
-    }
-    
-    response = requests.get(doc_url, verify=False, headers=headers)
+    doc_url = (f"https://{onbase_api_host}/ImagingAPI/v1/images/"
+               f"getbydocumenthandle/{document_handle}/download/")
+    response = requests.get(doc_url, verify=False,
+                            headers={"Accept": "application/json"}, timeout=60)
     response.raise_for_status()
-    
-    data = response.json()
-    fileext = data["Extension"].lower()
-    base64_pdf = data["File"]
-    file_bytes = base64.b64decode(base64_pdf)
-
+    data       = response.json()
+    file_bytes = base64.b64decode(data["File"])
     return file_bytes
 
 
-def get_content_type(filext: str) -> str:
-    """
-    Returns the correct Content-Type for Azure Content Understanding
-    based on file extension.
-    """
-    if not filext:
-        raise ValueError("filext is required")
+def analyze_binary_bytes(endpoint_client: EndpointClient,
+                         API_VERSION, analyzer_id,
+                         file_bytes: bytes,
+                         document_handle, poll_max_retries,
+                         poll_initial_delay, poll_interval,
+                         poll_timeout, token):
 
-    filext = filext.lower().lstrip(".")
-
-    if filext in ("tif", "tiff"):
-        return "image/tiff"
-    elif filext == "pdf":
-        return "application/pdf"
-    else:
-        raise ValueError(f"Unsupported file extension: {filext}")
-
-
-def analyze_binary_bytes(AZURE_AI_ENDPOINT, API_VERSION, analyzer_id,
-                         file_bytes: bytes, analyze_status,
-                         document_handle, poll_max_retries, token):
-    """
-    Analyze binary bytes using Azure AI Content Understanding.
-    Includes retry logic with exponential backoff for 429 errors.
-    Uses the endpoint passed in (one of many from the rotator).
-    """
-    
-    content_type = "application/pdf"
-    url = f"{AZURE_AI_ENDPOINT}contentunderstanding/analyzers/{analyzer_id}:analyzeBinary"
+    url    = (f"{endpoint_client.endpoint}contentunderstanding/"
+              f"analyzers/{analyzer_id}:analyzeBinary")
     params = {"api-version": API_VERSION, "_overload": "analyzeBinary"}
-
     headers = {
         "Authorization": f"Bearer {token.token}",
-        "Content-Type": "application/json"
+        "Content-Type":  "application/json"
     }
 
-    # Retry logic for initial POST request
+    # POST with retry + exponential backoff for 429
     max_retries = 5
-    base_delay = 1  # seconds
-    
+    base_delay  = 1
+
     for attempt in range(max_retries):
         try:
-            resp = requests.post(url, params=params, headers=headers, data=file_bytes)
+            resp = endpoint_client.post(url, params=params, headers=headers,
+                                        data=file_bytes, timeout=120)
             resp.raise_for_status()
-            break  # Success, exit retry loop
+            break
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 429:
                 if attempt < max_retries - 1:
-                    # Exponential backoff: 2, 4, 8, 16, 32 seconds
-                    delay = base_delay * (2 ** attempt)
-                    # Check for Retry-After header from the API
+                    delay       = base_delay * (2 ** attempt)
                     retry_after = e.response.headers.get('Retry-After')
                     if retry_after:
                         try:
                             delay = int(retry_after)
                         except ValueError:
                             pass
-                    print(f"⚠️ 429 Too Many Requests on {AZURE_AI_ENDPOINT} (attempt {attempt + 1}/{max_retries}). "
-                          f"Retrying in {delay}s...", file=sys.stderr, flush=True)
+                    print(f"⚠️ 429 on POST {endpoint_client.endpoint} "
+                          f"(attempt {attempt + 1}/{max_retries}). Retrying in {delay}s...",
+                          file=sys.stderr, flush=True)
                     time.sleep(delay)
                 else:
-                    print(f"❌ 429 Too Many Requests - Max retries exceeded on {AZURE_AI_ENDPOINT}", file=sys.stderr, flush=True)
+                    print(f"❌ 429 POST max retries exceeded on {endpoint_client.endpoint}",
+                          file=sys.stderr, flush=True)
                     raise
             else:
-                raise  # Re-raise non-429 errors
+                raise
 
     op_loc = resp.headers.get("Operation-Location")
     if not op_loc:
         raise RuntimeError("Missing Operation-Location header in response")
-    
-    # Wait for 6 secs before polling for response = this will prevent the 429 on polling hopefully 
-    delay = 6
-    time.sleep(delay)
 
-    # Retry logic for polling; poll_max_retries is passed as param
-    poll_attempt = 0
-    
+    time.sleep(poll_initial_delay)
+
+    poll_attempt  = 0
+    poll_deadline = time.monotonic() + poll_timeout     # hard deadline
+
     while True:
+        if time.monotonic() > poll_deadline:
+            raise TimeoutError(
+                f"Polling timed out after {poll_timeout}s for doc handle {document_handle}"
+            )
         try:
-            poll = requests.get(op_loc, headers=headers)
+            poll = endpoint_client.get(op_loc, headers=headers, timeout=30)
             poll.raise_for_status()
-            poll_attempt = 0  # Reset on success
-            
-            data = poll.json()
+            poll_attempt = 0
+
+            data           = poll.json()
             analyze_status = data.get("status")
-            
+
             if analyze_status in ("Succeeded", "Failed", "Cancelled"):
                 break
-            time.sleep(0.5)  # Poll every 0.5 seconds
-            
+            time.sleep(poll_interval)
+
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 429:
                 if poll_attempt < poll_max_retries:
-                    delay = 2 * (2 ** poll_attempt)
+                    delay       = 2 * (2 ** poll_attempt)
                     retry_after = e.response.headers.get('Retry-After')
                     if retry_after:
                         try:
@@ -542,7 +535,8 @@ def analyze_binary_bytes(AZURE_AI_ENDPOINT, API_VERSION, analyzer_id,
                     time.sleep(delay)
                     poll_attempt += 1
                 else:
-                    print(f"❌ 429 during polling - Max retries exceeded for doc handle {document_handle}", file=sys.stderr, flush=True)
+                    print(f"❌ 429 polling max retries exceeded for doc handle {document_handle}",
+                          file=sys.stderr, flush=True)
                     raise
             else:
                 raise
@@ -550,27 +544,18 @@ def analyze_binary_bytes(AZURE_AI_ENDPOINT, API_VERSION, analyzer_id,
     return data
 
 
-def append_line_to_file(file_client: ShareServiceClient, line: str):
-    """Thread-safe file append operation"""
+def append_line_to_file(file_client: ShareFileClient, line: str):
     data = (line + "\n").encode("utf-8")
-
-    # Use lock to ensure thread-safe file operations
     with file_write_lock:
         try:
-            props = file_client.get_file_properties()
+            props  = file_client.get_file_properties()
             offset = props.size
         except Exception:
-            # File does not exist yet
             file_client.create_file(len(data))
             file_client.upload_file(data)
             return
-
         file_client.resize_file(offset + len(data))
-        file_client.upload_range(
-            data=data,
-            offset=offset,
-            length=len(data)
-        )
+        file_client.upload_range(data=data, offset=offset, length=len(data))
 
 
 def delete_file_if_exists(file_client):
@@ -581,13 +566,10 @@ def delete_file_if_exists(file_client):
         print("ℹ️ File does not exist, nothing to delete")
 
 
-# Placeholder for AzureLogHandler - replace with your actual implementation
 class AzureLogHandler(logging.Handler):
     def emit(self, record):
         pass
 
-
-#################### main ###########################
 
 if __name__ == "__main__":
     main()
